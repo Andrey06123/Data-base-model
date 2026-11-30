@@ -75,6 +75,7 @@ namespace DataBaseModel.Sql
             if (t.IsKeyword("INSERT")) return ParseInsert();
             if (t.IsKeyword("GET")) return ParseGetRow();
             if (t.IsKeyword("DELETE")) return ParseDelete();
+            if (t.IsKeyword("SELECT")) return ParseSelect();
             if (t.IsKeyword("CHECK"))
             {
                 _pos++;
@@ -196,10 +197,91 @@ namespace DataBaseModel.Sql
             return ranges.ToArray();
         }
 
+        // SELECT [DISTINCT] * | col, ... FROM name [WHERE condition] [ORDER BY col [ASC|DESC], ...]
+        private Statement ParseSelect()
+        {
+            _pos++;
+            SelectStatement s = new SelectStatement { Distinct = AcceptKeyword("DISTINCT") };
+            if (!AcceptSymbol("*"))
+            {
+                DynamicArray<string> cols = new DynamicArray<string>();
+                do cols.Add(ExpectIdentifier("column name"));
+                while (AcceptSymbol(","));
+                s.Columns = cols.ToArray();
+            }
+            ExpectKeyword("FROM");
+            s.Table = ExpectIdentifier("table name");
+            if (AcceptKeyword("WHERE")) s.Where = ParseExpression();
+            if (AcceptKeyword("ORDER"))
+            {
+                ExpectKeyword("BY");
+                DynamicArray<OrderItem> items = new DynamicArray<OrderItem>();
+                do
+                {
+                    OrderItem item = new OrderItem { Column = ExpectIdentifier("column name") };
+                    if (AcceptKeyword("DESC")) item.Descending = true;
+                    else AcceptKeyword("ASC");
+                    items.Add(item);
+                } while (AcceptSymbol(","));
+                s.OrderBy = items.ToArray();
+            }
+            return s;
+        }
+
+        // condition := and-condition { OR and-condition }
         private Expression ParseExpression()
         {
-            throw Error("WHERE conditions are not supported yet");
+            Expression left = ParseAnd();
+            while (AcceptKeyword("OR")) left = new OrExpression { Left = left, Right = ParseAnd() };
+            return left;
         }
+
+        // and-condition := not-condition { AND not-condition }
+        private Expression ParseAnd()
+        {
+            Expression left = ParseNot();
+            while (AcceptKeyword("AND")) left = new AndExpression { Left = left, Right = ParseNot() };
+            return left;
+        }
+
+        // not-condition := NOT not-condition | ( condition ) | operand operator operand
+        private Expression ParseNot()
+        {
+            if (AcceptKeyword("NOT")) return new NotExpression { Inner = ParseNot() };
+            if (AcceptSymbol("("))
+            {
+                Expression inner = ParseExpression();
+                ExpectSymbol(")");
+                return inner;
+            }
+            Operand left = ParseOperand();
+            Token opToken = Peek;
+            CompareOp op;
+            if (opToken.IsSymbol("=")) op = CompareOp.Equal;
+            else if (opToken.IsSymbol("<>") || opToken.IsSymbol("!=")) op = CompareOp.NotEqual;
+            else if (opToken.IsSymbol("<")) op = CompareOp.Less;
+            else if (opToken.IsSymbol("<=")) op = CompareOp.LessOrEqual;
+            else if (opToken.IsSymbol(">")) op = CompareOp.Greater;
+            else if (opToken.IsSymbol(">=")) op = CompareOp.GreaterOrEqual;
+            else throw Error("Expected a comparison operator but found " + opToken);
+            _pos++;
+            return new Comparison { Left = left, Op = op, Right = ParseOperand() };
+        }
+
+        private Operand ParseOperand()
+        {
+            Token t = Peek;
+            if (t.Kind == TokenKind.Identifier && !IsReserved(t))
+            {
+                _pos++;
+                return new Operand { Column = t.Text };
+            }
+            return new Operand { Literal = ParseLiteral() };
+        }
+
+        private static bool IsReserved(Token t) =>
+            t.IsKeyword("AND") || t.IsKeyword("OR") || t.IsKeyword("NOT") || t.IsKeyword("ORDER")
+            || t.IsKeyword("FROM") || t.IsKeyword("WHERE");
 
         /// <summary>A number (optionally signed) or a quoted text.</summary>
         private Literal ParseLiteral()

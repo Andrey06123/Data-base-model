@@ -85,6 +85,7 @@ namespace DataBaseModel
                     case InsertStatement s: return Insert(s);
                     case GetRowStatement s: return GetRows(s);
                     case DeleteStatement s: return Delete(s);
+                    case SelectStatement s: return Select(s);
                     default: throw new DbException("This command is not supported yet.");
                 }
             }
@@ -281,14 +282,32 @@ namespace DataBaseModel
             }
             else
             {
-                // Only the numbers of the matching rows are collected, then the rows are deleted.
+                // Only the numbers of the matching rows are collected (4 bytes per row, never
+                // the rows themselves), then the rows are deleted.
+                Predicate where = s.Where != null ? Predicate.Bind(s.Where, t.Schema) : null;
                 DynamicArray<int> ids = new DynamicArray<int>();
-                foreach (StoredRow row in t.Scan()) ids.Add(row.RowId);
+                foreach (StoredRow row in FilterRows(t, where)) ids.Add(row.RowId);
                 for (int i = 0; i < ids.Count; i++)
                     if (t.Delete(ids[i])) deleted++;
             }
             t.Flush();
             return QueryResult.FromMessage(Text.FromLong(deleted) + " row(s) deleted.");
+        }
+
+        // ------------------------------------------------------------------ SELECT
+
+        private QueryResult Select(SelectStatement s)
+        {
+            TableStore t = Table(s.Table);
+            Predicate where = s.Where != null ? Predicate.Bind(s.Where, t.Schema) : null;
+            return SelectExecutor.Run(t.Schema, s, FilterRows(t, where));
+        }
+
+        /// <summary>The rows of a table that satisfy a condition (all rows when it is null).</summary>
+        private IEnumerable<StoredRow> FilterRows(TableStore t, Predicate where)
+        {
+            foreach (StoredRow row in t.Scan())
+                if (where == null || where.Test(row.Values)) yield return row;
         }
 
         // ------------------------------------------------------------------ helpers
