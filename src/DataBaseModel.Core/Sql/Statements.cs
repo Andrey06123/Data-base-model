@@ -112,6 +112,12 @@ namespace DataBaseModel.Sql
         public string Name;
     }
 
+    /// <summary>EXPLAIN SELECT ... / EXPLAIN DELETE ...: shows how the rows would be found.</summary>
+    public sealed class ExplainStatement : Statement
+    {
+        public Statement Inner;
+    }
+
     public sealed class CheckStatement : Statement
     {
         /// <summary>The table to check, or null for the whole database.</summary>

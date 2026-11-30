@@ -76,6 +76,12 @@ namespace DataBaseModel.Sql
             if (t.IsKeyword("GET")) return ParseGetRow();
             if (t.IsKeyword("DELETE")) return ParseDelete();
             if (t.IsKeyword("SELECT")) return ParseSelect();
+            if (t.IsKeyword("EXPLAIN"))
+            {
+                _pos++;
+                if (!Peek.IsKeyword("SELECT") && !Peek.IsKeyword("DELETE")) throw Error("Expected SELECT or DELETE after EXPLAIN");
+                return new ExplainStatement { Inner = ParseStatement() };
+            }
             if (t.IsKeyword("CHECK"))
             {
                 _pos++;

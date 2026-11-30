@@ -10,15 +10,25 @@ using DataBaseModel.Util;
 namespace DataBaseModel
 {
     /// <summary>
-    /// The public API of the DBMS. A database is a directory; every table is stored in its
-    /// own files inside it (see docs/FileFormat.md). Commands are executed with
+    /// The public API of the DBMS. A database is a directory; every table and every index is
+    /// stored in its own files inside it (see docs/FileFormat.md). Commands are executed with
     /// <see cref="Execute(string)"/>; the typed methods are used by the graphical interface.
     /// </summary>
     public sealed class Database : IDisposable
     {
         private const int MaxNameLength = 64;
 
+        /// <summary>An index that is open, with the table and column it belongs to.</summary>
+        private sealed class OpenIndex
+        {
+            public string Name;
+            public TableStore Table;
+            public int Column;
+            public BPlusTree Tree;
+        }
+
         private readonly HashMap<TableStore> _tables = new HashMap<TableStore>();
+        private readonly HashMap<OpenIndex> _indexes = new HashMap<OpenIndex>();
         private readonly DynamicArray<string> _startupProblems = new DynamicArray<string>();
 
         private Database(string directory)
@@ -50,16 +60,19 @@ namespace DataBaseModel
                         throw new CorruptDataException("Schema file '" + Path.GetFileName(files[i]) + "' describes table '" + schema.Name + "'.");
                     db._tables.Set(schema.Name, TableStore.Open(full, schema));
                 }
-                catch (Exception ex) when (ex is DbException || ex is IOException || ex is UnauthorizedAccessException)
+                catch (Exception ex) when (IsExpected(ex))
                 {
                     db._startupProblems.Add(Path.GetFileName(files[i]) + ": " + ex.Message);
                 }
             }
+            db.OpenIndexes();
             return db;
         }
 
         public void Dispose()
         {
+            DynamicArray<OpenIndex> indexes = _indexes.Values();
+            for (int i = 0; i < indexes.Count; i++) indexes[i].Tree.Dispose();
             DynamicArray<TableStore> all = _tables.Values();
             for (int i = 0; i < all.Count; i++) all[i].Dispose();
         }
@@ -86,6 +99,9 @@ namespace DataBaseModel
                     case GetRowStatement s: return GetRows(s);
                     case DeleteStatement s: return Delete(s);
                     case SelectStatement s: return Select(s);
+                    case CreateIndexStatement s: return CreateIndex(s);
+                    case DropIndexStatement s: return DropIndex(s.Name);
+                    case ExplainStatement s: return Explain(s);
                     default: throw new DbException("This command is not supported yet.");
                 }
             }
@@ -135,6 +151,7 @@ namespace DataBaseModel
             {
                 info.IndexNames[i] = t.Schema.Index(i).Name;
                 info.IndexColumns[i] = t.Schema.Index(i).Column;
+                if (_indexes.TryGet(info.IndexNames[i], out OpenIndex index)) info.IndexFileSizes[i] = index.Tree.FileSize;
             }
             return info;
         }
@@ -166,6 +183,13 @@ namespace DataBaseModel
         private QueryResult DropTable(string name)
         {
             TableStore t = Table(name);
+            DynamicArray<OpenIndex> indexes = IndexesOf(t);
+            for (int i = 0; i < indexes.Count; i++)
+            {
+                indexes[i].Tree.Dispose();
+                _indexes.Remove(indexes[i].Name);
+                DeleteFile(IndexPath(indexes[i].Name));
+            }
             t.Drop();
             _tables.Remove(name);
             return QueryResult.FromMessage("Table '" + t.Schema.Name + "' dropped.");
@@ -235,14 +259,15 @@ namespace DataBaseModel
                 rows[r] = row;
             }
 
-            int first = 0, last = 0;
+            DynamicArray<OpenIndex> indexes = IndexesOf(t);
+            int first = 0;
             for (int r = 0; r < rows.Length; r++)
             {
                 int id = t.Insert(rows[r]);
+                for (int i = 0; i < indexes.Count; i++) indexes[i].Tree.Insert(rows[r][indexes[i].Column], id);
                 if (r == 0) first = id;
-                last = id;
             }
-            t.Flush();
+            Flush(t, indexes);
             if (rows.Length == 1) return QueryResult.FromMessage("1 row inserted (row " + Text.FromLong(first) + ").");
             return QueryResult.FromMessage(Text.FromLong(rows.Length) + " rows inserted.");
         }
@@ -270,6 +295,7 @@ namespace DataBaseModel
         private QueryResult Delete(DeleteStatement s)
         {
             TableStore t = Table(s.Table);
+            DynamicArray<OpenIndex> indexes = IndexesOf(t);
             int deleted = 0;
             if (s.Rows != null)
             {
@@ -277,7 +303,7 @@ namespace DataBaseModel
                 {
                     int to = s.Rows[i].To < t.SlotCount ? s.Rows[i].To : t.SlotCount;
                     for (int id = s.Rows[i].From; id <= to; id++)
-                        if (t.Delete(id)) deleted++;
+                        if (DeleteRow(t, indexes, id)) deleted++;
                 }
             }
             else
@@ -288,10 +314,23 @@ namespace DataBaseModel
                 DynamicArray<int> ids = new DynamicArray<int>();
                 foreach (StoredRow row in FilterRows(t, where)) ids.Add(row.RowId);
                 for (int i = 0; i < ids.Count; i++)
-                    if (t.Delete(ids[i])) deleted++;
+                    if (DeleteRow(t, indexes, ids[i])) deleted++;
             }
-            t.Flush();
+            Flush(t, indexes);
             return QueryResult.FromMessage(Text.FromLong(deleted) + " row(s) deleted.");
+        }
+
+        private static bool DeleteRow(TableStore t, DynamicArray<OpenIndex> indexes, int rowId)
+        {
+            if (indexes.Count > 0)
+            {
+                if (!t.TryRead(rowId, out Value[] row)) return false;
+                for (int i = 0; i < indexes.Count; i++)
+                    if (!indexes[i].Tree.Delete(row[indexes[i].Column], rowId))
+                        throw new CorruptDataException("Index '" + indexes[i].Name + "' has no entry for row "
+                            + Text.FromLong(rowId) + ". Run CHECK to repair it.");
+            }
+            return t.Delete(rowId);
         }
 
         // ------------------------------------------------------------------ SELECT
@@ -303,11 +342,188 @@ namespace DataBaseModel
             return SelectExecutor.Run(t.Schema, s, FilterRows(t, where));
         }
 
+        private QueryResult Explain(ExplainStatement s)
+        {
+            string table;
+            Expression condition;
+            if (s.Inner is SelectStatement select)
+            {
+                table = select.Table;
+                condition = select.Where;
+            }
+            else
+            {
+                DeleteStatement delete = (DeleteStatement)s.Inner;
+                if (delete.Rows != null) return QueryResult.FromMessage("Direct access to the listed row numbers.");
+                table = delete.Table;
+                condition = delete.Where;
+            }
+            TableStore t = Table(table);
+            Predicate where = condition != null ? Predicate.Bind(condition, t.Schema) : null;
+            IndexPlan plan = PlanFor(t, where, out OpenIndex index);
+            if (plan == null) return QueryResult.FromMessage("Full table scan of '" + t.Schema.Name + "'.");
+            return QueryResult.FromMessage(plan.Describe(index.Name, t.Schema[plan.Column].Name));
+        }
+
         /// <summary>The rows of a table that satisfy a condition (all rows when it is null).</summary>
         private IEnumerable<StoredRow> FilterRows(TableStore t, Predicate where)
         {
+            IndexPlan plan = PlanFor(t, where, out OpenIndex index);
+            if (plan == null) return ScanRows(t, where);
+            return IndexRows(t, where, plan, index);
+        }
+
+        private static IEnumerable<StoredRow> ScanRows(TableStore t, Predicate where)
+        {
             foreach (StoredRow row in t.Scan())
                 if (where == null || where.Test(row.Values)) yield return row;
+        }
+
+        private static IEnumerable<StoredRow> IndexRows(TableStore t, Predicate where, IndexPlan plan, OpenIndex index)
+        {
+            if (plan.IsEmpty) yield break;
+            foreach (int rowId in index.Tree.Range(plan.HasLow, plan.Low, plan.HasHigh, plan.High))
+            {
+                if (!t.TryRead(rowId, out Value[] row))
+                    throw new CorruptDataException("Index '" + index.Name + "' refers to the missing row "
+                        + Text.FromLong(rowId) + ". Run CHECK to repair it.");
+                if (where.Test(row)) yield return new StoredRow(rowId, row);
+            }
+        }
+
+        private IndexPlan PlanFor(TableStore t, Predicate where, out OpenIndex chosen)
+        {
+            chosen = null;
+            DynamicArray<OpenIndex> indexes = IndexesOf(t);
+            if (indexes.Count == 0) return null;
+            IndexPlan plan = IndexPlan.Choose(where, column => FindIndex(indexes, column) != null);
+            if (plan != null) chosen = FindIndex(indexes, plan.Column);
+            return plan;
+        }
+
+        private static OpenIndex FindIndex(DynamicArray<OpenIndex> indexes, int column)
+        {
+            for (int i = 0; i < indexes.Count; i++)
+                if (indexes[i].Column == column) return indexes[i];
+            return null;
+        }
+
+        // ------------------------------------------------------------------ CREATE / DROP INDEX
+
+        private QueryResult CreateIndex(CreateIndexStatement s)
+        {
+            CheckName(s.Name, "index");
+            if (_indexes.ContainsKey(s.Name)) throw new DbException("Index '" + s.Name + "' already exists.");
+            TableStore t = Table(s.Table);
+            int column = t.Schema.ColumnOrThrow(s.Column);
+            for (int i = 0; i < t.Schema.IndexCount; i++)
+                if (Text.EqualsIgnoreCase(t.Schema.Index(i).Column, t.Schema[column].Name))
+                    throw new DbException("Column '" + t.Schema[column].Name + "' already has the index '" + t.Schema.Index(i).Name + "'.");
+
+            BPlusTree tree = BuildIndex(t, column, IndexPath(s.Name));
+            t.Schema.AddIndex(new IndexDefinition(s.Name, t.Schema[column].Name));
+            try
+            {
+                t.SaveSchema();
+            }
+            catch
+            {
+                t.Schema.RemoveIndex(s.Name);
+                tree.Dispose();
+                DeleteFile(IndexPath(s.Name));
+                throw;
+            }
+            _indexes.Set(s.Name, new OpenIndex { Name = s.Name, Table = t, Column = column, Tree = tree });
+            return QueryResult.FromMessage("Index '" + s.Name + "' created on " + t.Schema.Name + "(" + t.Schema[column].Name
+                + ") with " + Text.FromLong(tree.EntryCount) + " entries.");
+        }
+
+        private QueryResult DropIndex(string name)
+        {
+            if (!_indexes.TryGet(name, out OpenIndex index)) throw new DbException("Index '" + name + "' does not exist.");
+            index.Table.Schema.RemoveIndex(index.Name);
+            index.Table.SaveSchema();
+            index.Tree.Dispose();
+            _indexes.Remove(index.Name);
+            DeleteFile(IndexPath(index.Name));
+            return QueryResult.FromMessage("Index '" + index.Name + "' dropped.");
+        }
+
+        /// <summary>
+        /// Creates a new index file from the rows of the table: the (key, row number) pairs are
+        /// sorted with the external sorter and the tree is built bottom-up from them.
+        /// </summary>
+        private static BPlusTree BuildIndex(TableStore t, int column, string path)
+        {
+            DeleteFile(path);
+            DataType type = t.Schema[column].Type;
+            try
+            {
+                using (ExternalSorter sorter = new ExternalSorter(new[] { type }, (a, b) =>
+                {
+                    int c = a.Values[0].CompareTo(b.Values[0]);
+                    return c != 0 ? c : (a.RowId < b.RowId ? -1 : (a.RowId > b.RowId ? 1 : 0));
+                }))
+                {
+                    foreach (StoredRow row in t.Scan())
+                        sorter.Add(new StoredRow(row.RowId, new[] { BPlusTree.Truncate(row.Values[column]) }));
+                    BPlusTree tree = BPlusTree.BulkCreate(path, type, sorter.Sorted());
+                    tree.Flush();
+                    return tree;
+                }
+            }
+            catch
+            {
+                DeleteFile(path);
+                throw;
+            }
+        }
+
+        /// <summary>
+        /// Opens the indexes listed in the table schemas. An index holds only derived data, so
+        /// one that is missing or damaged is rebuilt from its table.
+        /// </summary>
+        private void OpenIndexes()
+        {
+            DynamicArray<TableStore> tables = _tables.Values();
+            for (int ti = 0; ti < tables.Count; ti++)
+            {
+                TableStore t = tables[ti];
+                for (int i = 0; i < t.Schema.IndexCount; i++)
+                {
+                    IndexDefinition def = t.Schema.Index(i);
+                    if (_indexes.ContainsKey(def.Name))
+                    {
+                        _startupProblems.Add("Index name '" + def.Name + "' is used twice; the index on table '" + t.Schema.Name + "' is ignored.");
+                        continue;
+                    }
+                    int column = t.Schema.FindColumn(def.Column);
+                    BPlusTree tree = null;
+                    try
+                    {
+                        tree = BPlusTree.Open(IndexPath(def.Name), t.Schema[column].Type);
+                        if (tree.EntryCount != t.RowCount)
+                            throw new CorruptDataException("it has " + Text.FromLong(tree.EntryCount) + " entries but the table has "
+                                + Text.FromLong(t.RowCount) + " rows");
+                    }
+                    catch (Exception ex) when (IsExpected(ex))
+                    {
+                        if (tree != null) tree.Dispose();
+                        tree = null;
+                        try
+                        {
+                            tree = BuildIndex(t, column, IndexPath(def.Name));
+                            _startupProblems.Add("Index '" + def.Name + "' was damaged (" + ex.Message + ") and has been rebuilt.");
+                        }
+                        catch (Exception ex2) when (IsExpected(ex2))
+                        {
+                            _startupProblems.Add("Index '" + def.Name + "' is damaged and could not be rebuilt: " + ex2.Message);
+                        }
+                    }
+                    if (tree != null)
+                        _indexes.Set(def.Name, new OpenIndex { Name = def.Name, Table = t, Column = column, Tree = tree });
+                }
+            }
         }
 
         // ------------------------------------------------------------------ helpers
@@ -317,6 +533,22 @@ namespace DataBaseModel
             if (!_tables.TryGet(name, out TableStore t)) throw new DbException("Table '" + name + "' does not exist.");
             return t;
         }
+
+        private DynamicArray<OpenIndex> IndexesOf(TableStore t)
+        {
+            DynamicArray<OpenIndex> result = new DynamicArray<OpenIndex>();
+            for (int i = 0; i < t.Schema.IndexCount; i++)
+                if (_indexes.TryGet(t.Schema.Index(i).Name, out OpenIndex index) && index.Table == t) result.Add(index);
+            return result;
+        }
+
+        private static void Flush(TableStore t, DynamicArray<OpenIndex> indexes)
+        {
+            t.Flush();
+            for (int i = 0; i < indexes.Count; i++) indexes[i].Tree.Flush();
+        }
+
+        private string IndexPath(string name) => Path.Combine(Directory, name + ".index");
 
         private static string[] ColumnNames(TableSchema schema)
         {
@@ -341,6 +573,14 @@ namespace DataBaseModel
             string[] reserved = { "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "LPT1", "LPT2", "LPT3" };
             for (int i = 0; i < reserved.Length; i++)
                 if (Text.Equals(upper, reserved[i])) throw new DbException("'" + name + "' cannot be used as a " + what + " name.");
+        }
+
+        private static bool IsExpected(Exception ex) =>
+            ex is DbException || ex is IOException || ex is UnauthorizedAccessException;
+
+        private static void DeleteFile(string path)
+        {
+            if (File.Exists(path)) File.Delete(path);
         }
 
         private static bool EndsWith(string s, string suffix)
