@@ -23,6 +23,7 @@ namespace DataBaseModel.Engine
         private readonly DynamicArray<StoredRow> _buffer = new DynamicArray<StoredRow>();
         private readonly DynamicArray<string> _runs = new DynamicArray<string>();
         private long _bufferedBytes;
+        private static long _runCounter;
 
         public ExternalSorter(DataType[] types, Comparison<StoredRow> compare)
         {
@@ -93,7 +94,10 @@ namespace DataBaseModel.Engine
         private void SpillRun()
         {
             Sorting.Sort(_buffer, _compare);
-            string path = Path.Combine(Path.GetTempPath(), "dbm-sort-" + Guid.NewGuid().ToString("N") + ".run");
+            long unique = System.Threading.Interlocked.Increment(ref _runCounter);
+            string path = Path.Combine(Path.GetTempPath(), "dbm-sort-" + Text.FromLong(Environment.ProcessId) + "-"
+                + Text.FromLong(unique) + ".run");
+            if (File.Exists(path)) File.Delete(path); // left over from an earlier process with the same id
             _runs.Add(path);
             using (FileStream fs = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536))
             {
