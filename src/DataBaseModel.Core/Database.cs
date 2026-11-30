@@ -102,6 +102,7 @@ namespace DataBaseModel
                     case CreateIndexStatement s: return CreateIndex(s);
                     case DropIndexStatement s: return DropIndex(s.Name);
                     case ExplainStatement s: return Explain(s);
+                    case CheckStatement s: return QueryResult.FromMessage(Check(s.Table).ToString());
                     default: throw new DbException("This command is not supported yet.");
                 }
             }
@@ -524,6 +525,116 @@ namespace DataBaseModel
                         _indexes.Set(def.Name, new OpenIndex { Name = def.Name, Table = t, Column = column, Tree = tree });
                 }
             }
+        }
+
+        // ------------------------------------------------------------------ CHECK
+
+        /// <summary>
+        /// Verifies the stored data of one table (or of the whole database when
+        /// <paramref name="table"/> is null). Indexes that fail the check are rebuilt.
+        /// </summary>
+        public CheckReport Check(string table = null)
+        {
+            DynamicArray<string> problems = new DynamicArray<string>();
+            DynamicArray<string> repairs = new DynamicArray<string>();
+            DynamicArray<string> notes = new DynamicArray<string>();
+            CheckReport report = new CheckReport();
+
+            DynamicArray<TableStore> tables = new DynamicArray<TableStore>();
+            if (table != null) tables.Add(Table(table));
+            else
+            {
+                string[] names = TableNames();
+                for (int i = 0; i < names.Length; i++) tables.Add(Table(names[i]));
+            }
+
+            for (int ti = 0; ti < tables.Count; ti++)
+            {
+                TableStore t = tables[ti];
+                ProblemList tableProblems = new ProblemList(problems, "Table '" + t.Schema.Name + "': ");
+                try
+                {
+                    report.RowsChecked += IntegrityChecker.CheckTable(t, tableProblems);
+                }
+                catch (Exception ex) when (IsExpected(ex))
+                {
+                    tableProblems.Add(ex.Message);
+                }
+                report.TablesChecked++;
+
+                DynamicArray<OpenIndex> indexes = IndexesOf(t);
+                for (int i = 0; i < indexes.Count; i++)
+                {
+                    OpenIndex index = indexes[i];
+                    DynamicArray<string> found = new DynamicArray<string>();
+                    IntegrityChecker.CheckIndex(index.Tree, t, index.Column, new ProblemList(found, ""));
+                    report.IndexesChecked++;
+                    if (found.Count == 0) continue;
+                    if (tableProblems.Count > 0)
+                    {
+                        // The index is built from the table, so it can be rebuilt only from intact data.
+                        problems.Add("Index '" + index.Name + "': " + found[0] + " It cannot be rebuilt while the table is damaged.");
+                        continue;
+                    }
+                    try
+                    {
+                        index.Tree.Dispose();
+                        index.Tree = BuildIndex(t, index.Column, IndexPath(index.Name));
+                        repairs.Add("Index '" + index.Name + "' (" + found[0] + ") has been rebuilt.");
+                    }
+                    catch (Exception ex) when (IsExpected(ex))
+                    {
+                        _indexes.Remove(index.Name);
+                        problems.Add("Index '" + index.Name + "': " + found[0] + " Rebuilding failed: " + ex.Message);
+                    }
+                }
+                // An index listed in the schema that could not be opened at all.
+                for (int i = 0; i < t.Schema.IndexCount; i++)
+                    if (!_indexes.ContainsKey(t.Schema.Index(i).Name))
+                        problems.Add("Index '" + t.Schema.Index(i).Name + "' of table '" + t.Schema.Name + "' is not available.");
+            }
+
+            if (table == null)
+            {
+                // Tables whose files could not be opened at startup.
+                string[] files = System.IO.Directory.GetFiles(Directory);
+                for (int i = 0; i < files.Length; i++)
+                {
+                    if (!EndsWith(files[i], ".schema")) continue;
+                    string name = Path.GetFileNameWithoutExtension(files[i]);
+                    if (_tables.ContainsKey(name)) continue;
+                    try
+                    {
+                        TableSchema schema = SchemaFile.Read(files[i]);
+                        TableStore.Open(Directory, schema).Dispose();
+                        notes.Add("Table '" + name + "' is readable now; reopen the database to load it.");
+                    }
+                    catch (Exception ex) when (IsExpected(ex))
+                    {
+                        problems.Add("Table '" + name + "' cannot be opened: " + ex.Message);
+                    }
+                }
+                IntegrityChecker.CheckStrayFiles(Directory, IsKnownFile, notes);
+            }
+
+            report.Problems = problems.ToArray();
+            report.Repairs = repairs.ToArray();
+            report.Notes = notes.ToArray();
+            return report;
+        }
+
+        private bool IsKnownFile(string fileName)
+        {
+            string[] tableExtensions = { ".schema", ".rows", ".data" };
+            for (int i = 0; i < tableExtensions.Length; i++)
+            {
+                if (!EndsWith(fileName, tableExtensions[i])) continue;
+                string baseName = Text.Slice(fileName, 0, fileName.Length - tableExtensions[i].Length);
+                return _tables.ContainsKey(baseName) || File.Exists(TableStore.SchemaPathFor(Directory, baseName));
+            }
+            if (EndsWith(fileName, ".index"))
+                return _indexes.ContainsKey(Text.Slice(fileName, 0, fileName.Length - 6));
+            return false;
         }
 
         // ------------------------------------------------------------------ helpers

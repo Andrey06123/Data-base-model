@@ -38,6 +38,29 @@ namespace DataBaseModel.Cli
             using (db)
             {
                 ReportStartupProblems(db);
+
+                // --check: full verification of the stored data before anything else.
+                if (args.Length > 1 && Text.Equals(args[1], "--check"))
+                {
+                    bool ok;
+                    try
+                    {
+                        CheckReport report = db.Check();
+                        Console.WriteLine(report.ToString());
+                        ok = report.IsOk;
+                    }
+                    catch (Exception ex)
+                    {
+                        Console.Error.WriteLine("Error: " + ex.Message);
+                        ok = false;
+                    }
+                    string[] rest = new string[args.Length - 1];
+                    rest[0] = args[0];
+                    for (int i = 2; i < args.Length; i++) rest[i - 1] = args[i];
+                    args = rest;
+                    if (args.Length == 1) return ok ? 0 : 4;
+                }
+
                 if (args.Length == 1) return Interactive(db);
                 if (Text.Equals(args[1], "-f"))
                 {
@@ -120,7 +143,8 @@ namespace DataBaseModel.Cli
 
         private static int Interactive(Database db)
         {
-            Console.WriteLine("DataBaseModel - database '" + db.Directory + "'.");
+            Console.WriteLine("DataBaseModel - database '" + db.Directory + "' with "
+                + Text.FromLong(db.TableNames().Length) + " table(s).");
             Console.WriteLine("Type HELP for the list of commands, EXIT to quit.");
             TextBuilder buffer = new TextBuilder();
             while (true)
@@ -175,6 +199,7 @@ namespace DataBaseModel.Cli
             Console.WriteLine("  DataBaseModel <database-dir>                    interactive mode");
             Console.WriteLine("  DataBaseModel <database-dir> <command>          execute commands (separated by ';')");
             Console.WriteLine("  DataBaseModel <database-dir> -f <script-file>   execute the commands in a file");
+            Console.WriteLine("  DataBaseModel <database-dir> --check [...]      verify all stored data first");
             Console.WriteLine();
             PrintHelp();
         }
@@ -193,6 +218,7 @@ namespace DataBaseModel.Cli
             Console.WriteLine("  SELECT [DISTINCT] *|col, ... FROM T [WHERE <condition>] [ORDER BY col [ASC|DESC], ...]");
             Console.WriteLine("  CREATE INDEX I ON T (col)");
             Console.WriteLine("  DROP INDEX I");
+            Console.WriteLine("  EXPLAIN SELECT ... | EXPLAIN DELETE ...");
             Console.WriteLine("  CHECK [TABLE T]");
             Console.WriteLine("Conditions: =, <>, !=, <, <=, >, >=, AND, OR, NOT and parentheses.");
         }
