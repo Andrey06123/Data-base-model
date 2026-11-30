@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- The DBMS engine and its public API. Used by the console, the GUI and the tests. -->
+  <PropertyGroup>
+    <TargetFramework>net9.0</TargetFramework>
+    <!-- Implicit usings are disabled on purpose: the assignment forbids LINQ and the
+         built-in collections, so every namespace in use is imported explicitly. -->
+    <ImplicitUsings>disable</ImplicitUsings>
+    <Nullable>disable</Nullable>
+    <RootNamespace>DataBaseModel</RootNamespace>
+    <AssemblyName>DataBaseModel.Core</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="DataBaseModel" />
+    <InternalsVisibleTo Include="DataBaseModelGui" />
+    <InternalsVisibleTo Include="DataBaseModel.Tests" />
+  </ItemGroup>
+
+</Project>
